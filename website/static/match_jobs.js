@@ -122,6 +122,7 @@ function show(job) {
 async function loadMatches() {
   if (!activeQuery) return;
   const requestId = ++latestRequest;
+  $("match-status").classList.remove("failed");
   const params = new URLSearchParams({ profile: activeQuery.profile, page });
   if (activeQuery.location.length) params.set("location", JSON.stringify(activeQuery.location));
   $("match-status").textContent = "Searching all eligible postings… The first search may take longer while matrix positions are prepared.";
@@ -158,6 +159,7 @@ async function loadMatches() {
     $("result-count").textContent = "Search failed";
     $("first-page").disabled = $("previous-page").disabled = $("next-page").disabled = $("last-page").disabled = true;
     $("match-status").textContent = `Unable to find matches: ${error.message}`;
+    $("match-status").classList.add("failed");
   }
 }
 

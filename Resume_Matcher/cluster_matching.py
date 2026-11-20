@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT.parent / "Job Matrix"))
+sys.path.insert(0, str(ROOT.parent / "Job_Matrix"))
 import job_matrix
 import title_index
 

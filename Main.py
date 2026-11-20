@@ -26,7 +26,7 @@ SEQUENTIAL_SCRAPERS = (
 
 ICIMS_CHUNKS = 4
 
-MATRIX_SCRIPT = PROJECT_ROOT / "Job Matrix" / "job_matrix.py"
+MATRIX_SCRIPT = PROJECT_ROOT / "Job_Matrix" / "job_matrix.py"
 
 
 def initialize_database():
@@ -101,13 +101,13 @@ def run_scrapers():
     run_icims_parallel()
     print("Finished Jobs.icims_main", flush=True)
 
-    print(f"\n[{total}/{total}] Starting Jobs.workday_alt", flush=True)
-    subprocess.run(
-        [sys.executable, "-u", "-m", "Jobs.workday_alt"],
-        cwd=PROJECT_ROOT,
-        check=True,
-    )
-    print("Finished Jobs.workday_alt", flush=True)
+    # print(f"\n[{total}/{total}] Starting Jobs.workday_alt", flush=True)
+    # subprocess.run(
+    #     [sys.executable, "-u", "-m", "Jobs.workday_alt"],
+    #     cwd=PROJECT_ROOT,
+    #     check=True,
+    # )
+    # print("Finished Jobs.workday_alt", flush=True)
 
     print("\nAll scrapers finished successfully.", flush=True)
 

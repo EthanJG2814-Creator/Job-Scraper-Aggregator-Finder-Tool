@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, urlparse
 import pycountry
 
 WEBSITE_DIR = Path(__file__).resolve().parent
-MATRIX_DIR = WEBSITE_DIR.parent / "Job Matrix"
+MATRIX_DIR = WEBSITE_DIR.parent / "Job_Matrix"
 _matrix = {"store": None, "mtime": None}
 RESUME_PROFILES_PATH = WEBSITE_DIR.parent / "Resume_Matcher" / "data" / "profiles.json"
 _resume_lock = threading.Lock()
@@ -421,7 +421,7 @@ def matrix_store():
     folder = current_data_dir()
     meta = folder / "meta.json"
     if not meta.exists():
-        raise FileNotFoundError('Job Matrix data not built. Run: python "Job Matrix/job_matrix.py" update')
+        raise FileNotFoundError('Job Matrix data not built. Run: python Job_Matrix/job_matrix.py update')
     stamp = (str(folder), meta.stat().st_mtime)
     if _matrix["store"] is None or _matrix["mtime"] != stamp:
         from matrix_store import MatrixStore

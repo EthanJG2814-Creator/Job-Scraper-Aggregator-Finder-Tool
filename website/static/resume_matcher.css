@@ -29,6 +29,9 @@
 .current-label { display: flex; gap: 8px; align-items: center; }
 .current-label input { height: auto; }
 .resume-status { min-height: 1.5em; margin: -12px 0 12px; color: var(--accent); font-size: 13px; }
+#index-status { min-height: 1.5em; margin: 14px 0 6px; font-size: 13px; }
+#match-status { margin: 0 0 14px; }
+#match-status.failed { padding: 10px 12px; border: 1px solid #d9b3a8; border-left: 3px solid var(--accent); background: #fbefe9; font-weight: 700; }
 [hidden] { display: none !important; }
 @media (max-width: 800px) {
   .resume-layout, .resume-fields { grid-template-columns: 1fr; }
