@@ -4,7 +4,8 @@
 .resume-panel h2 { margin: 0 0 18px; font-size: 19px; }
 .resume-form { display: grid; gap: 9px; }
 .resume-form label { font-size: 12px; font-weight: 700; }
-.resume-form input:not([type="checkbox"]), .resume-form textarea { width: 100%; }
+.resume-form input:not([type="checkbox"]), .resume-form textarea, .resume-form select { width: 100%; }
+.resume-form select { height: 38px; padding: 0 10px; border: 1px solid var(--line); border-radius: 3px; color: var(--ink); background: var(--paper); font: inherit; }
 .resume-form textarea { resize: vertical; padding: 10px 12px; border: 1px solid var(--line); border-radius: 3px; color: var(--ink); background: var(--paper); font: inherit; }
 .resume-form textarea:focus { outline: 2px solid var(--lime); outline-offset: 1px; }
 .resume-primary, .resume-danger { min-height: 38px; padding: 0 15px; border: 0; border-radius: 3px; color: white; background: var(--accent); font-weight: 700; cursor: pointer; }
@@ -23,6 +24,7 @@
 .experience-description { white-space: pre-wrap; line-height: 1.6; }
 .experience-card .form-actions { margin-top: 12px; }
 .experience-form { margin-top: 26px; padding-top: 4px; }
+.experience-form h2 { margin: 0 0 8px; font-size: 18px; }
 .experience-form h3 { margin: 0 0 8px; font-size: 16px; }
 .resume-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .resume-fields label { display: grid; gap: 6px; }
@@ -32,6 +34,10 @@
 #index-status { min-height: 1.5em; margin: 14px 0 6px; font-size: 13px; }
 #match-status { margin: 0 0 14px; }
 #match-status.failed { padding: 10px 12px; border: 1px solid #d9b3a8; border-left: 3px solid var(--accent); background: #fbefe9; font-weight: 700; }
+.duplicate-postings { margin: 0 0 18px; padding: 10px 12px; border: 1px solid var(--line); background: #fbfcf8; }
+.duplicate-postings summary { cursor: pointer; font-size: 13px; font-weight: 700; }
+.duplicate-postings .job-facts { margin: 8px 0 0; }
+.duplicate-postings .apply-link { margin: 0; }
 [hidden] { display: none !important; }
 @media (max-width: 800px) {
   .resume-layout, .resume-fields { grid-template-columns: 1fr; }

@@ -15,6 +15,9 @@ from urllib.parse import parse_qs, urlparse
 
 import pycountry
 
+# Step 2 of Resume Matcher re-scores this many postings at a time against their own full descriptions.
+WINDOW_SIZE = 200
+
 WEBSITE_DIR = Path(__file__).resolve().parent
 MATRIX_DIR = WEBSITE_DIR.parent / "Job_Matrix"
 _matrix = {"store": None, "mtime": None}
@@ -24,6 +27,10 @@ TITLE_INDEX_SCRIPT = WEBSITE_DIR.parent / "Resume_Matcher" / "title_index.py"
 TITLE_INDEX_PATH = WEBSITE_DIR.parent / "Resume_Matcher" / "data" / "title_embeddings.sqlite3"
 TITLE_INDEX_LOG = WEBSITE_DIR.parent / "Resume_Matcher" / "data" / "title_index.log"
 CLUSTER_SCRIPT = WEBSITE_DIR.parent / "Resume_Matcher" / "cluster_matching.py"
+sys.path.insert(0, str(WEBSITE_DIR.parent / "Resume_Matcher"))
+import degree_parser
+import career_op_export
+
 _title_lock = threading.Lock()
 _title_index_cache = {"stamp": None, "data": None}
 _title_query_cache = {}
@@ -60,7 +67,9 @@ def load_resume_profiles():
         raise OSError("The candidate profiles file has duplicate IDs.")
     try:
         for item in data["profiles"]:
-            validate_resume_profile(item)
+            cleaned = validate_resume_profile(item)
+            item["education"] = cleaned["education"]
+            item["activities"] = cleaned["activities"]
     except ValueError as error:
         raise OSError(f"The candidate profiles file has invalid data: {error}") from error
     return data["profiles"]
@@ -117,7 +126,65 @@ def validate_resume_profile(data):
             raise ValueError("End date must not be before start date.")
         values["current"] = current
         cleaned.append(values)
-    return {"name": name.strip(), "experiences": cleaned}
+    return {
+        "name": name.strip(),
+        "experiences": cleaned,
+        "activities": validate_activities(data.get("activities")),
+        "education": validate_education(data.get("education")),
+    }
+
+
+def validate_activities(data):
+    if data is None:
+        data = []
+    if not isinstance(data, list) or len(data) > 200:
+        raise ValueError("Projects and activities must be a list of at most 200 entries.")
+    cleaned = []
+    for activity in data:
+        if not isinstance(activity, dict):
+            raise ValueError("Invalid project or activity entry.")
+        values = {}
+        for field, limit in (("name", 200), ("role", 200), ("description", 10000)):
+            value = activity.get(field, "")
+            if not isinstance(value, str) or len(value) > limit:
+                raise ValueError(f"Invalid {field} in project or activity.")
+            values[field] = value.strip()
+        if not values["name"]:
+            raise ValueError("Each project or activity requires a name.")
+        if not values["description"]:
+            raise ValueError(f"Add a description for '{values['name']}' to place it on the Job Matrix.")
+        cleaned.append(values)
+    return cleaned
+
+
+def validate_education(data):
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise ValueError("Invalid education.")
+    highest = data.get("highest_degree", "")
+    if highest != "" and highest not in degree_parser.DEGREE_LEVELS:
+        raise ValueError("Unknown highest degree.")
+    for field in ("has_masters", "has_associate"):
+        if not isinstance(data.get(field, False), bool):
+            raise ValueError("Degree answers must be true or false.")
+    title = data.get("degree_title", "")
+    if not isinstance(title, str) or len(title) > 200:
+        raise ValueError("Degree title must be at most 200 characters.")
+    education = {
+        "highest_degree": highest,
+        "has_masters": data.get("has_masters", False) and highest == "doctorate",
+        "has_associate": data.get("has_associate", False) and highest in ("bachelors", "masters", "doctorate"),
+        "degree_title": title.strip(),
+    }
+    for field in ("licenses", "certifications"):
+        items = data.get(field, [])
+        if not isinstance(items, list) or len(items) > 50 or any(
+            not isinstance(item, str) or len(item) > 200 for item in items
+        ):
+            raise ValueError(f"{field.capitalize()} must be a list of at most 50 entries of 200 characters.")
+        education[field] = [item.strip() for item in items if item.strip()]
+    return education
 
 
 def change_resume_profile(data):
@@ -316,17 +383,22 @@ def cluster_title_positions(store, vectors):
         try:
             positions = np.load(data, allow_pickle=False)
             estimated = np.load(data, allow_pickle=False)
+            link_nodes = np.load(data, allow_pickle=False)
+            link_weights = np.load(data, allow_pickle=False)
         except (ValueError, EOFError) as error:
             raise OSError("The matrix placement worker returned invalid data.") from error
         if (
             positions.shape != (len(vectors), 3) or estimated.shape != (len(vectors),)
             or estimated.dtype != np.bool_ or not np.isfinite(positions).all()
+            or link_nodes.ndim != 2 or link_nodes.shape[0] != len(vectors)
+            or link_weights.shape != link_nodes.shape or not np.isfinite(link_weights).all()
+            or link_nodes.min() < 0 or link_nodes.max() >= len(store._embeddings)
         ):
             raise OSError("The matrix placement worker returned invalid positions.")
         if stamp != (TITLE_INDEX_PATH.stat().st_mtime_ns, TITLE_INDEX_PATH.stat().st_size):
             raise TitleIndexUnavailable("The title index changed while placing jobs; retry the search.")
-        _cluster_positions_cache.update(key=key, data=(positions, estimated))
-        return positions, estimated
+        _cluster_positions_cache.update(key=key, data=(positions, estimated, link_nodes, link_weights))
+        return positions, estimated, link_nodes, link_weights
 
 
 def cluster_experience_embeddings(descriptions):
@@ -350,6 +422,11 @@ def cluster_experience_embeddings(descriptions):
 
 
 def cluster_scores(conn, profile, titles, exact, lookup, title_positions, store):
+    return anchor_scores(cluster_anchors(conn, profile, titles, exact, lookup, title_positions, store), title_positions, store)
+
+
+def cluster_anchors(conn, profile, titles, exact, lookup, title_positions, store):
+    """3D matrix position of each work experience."""
     import numpy as np
 
     names = [None] * len(lookup)
@@ -390,22 +467,71 @@ def cluster_scores(conn, profile, titles, exact, lookup, title_positions, store)
         placed = interpolate_positions(vectors, store._embeddings, store.pos)
         for i, position in zip(missing, placed):
             anchors[i] = position
-    anchors = np.asarray(anchors, dtype=np.float32)
+    return np.asarray(anchors, dtype=np.float32)
+
+
+def activity_vectors(activities):
+    import numpy as np
+
+    vectors = cluster_experience_embeddings([activity["description"] for activity in activities])
+    return (vectors / np.linalg.norm(vectors, axis=1, keepdims=True)).astype(np.float32)
+
+
+def activity_scores(activities, link_nodes, link_weights, store):
+    """Score every job title against each activity in the full embedding space.
+
+    An activity's description is compared with every matrix node, and each title takes the
+    weighted similarity of the nodes it is linked to. Similarities are rescaled on a fixed
+    floor-to-ceiling range, so a vague activity cannot score as high as a strongly matching
+    one. Activities are then combined with a soft maximum: the best match dominates, other
+    relevant ones add a small bonus, and weak ones never lower the score.
+    """
+    import numpy as np
+
+    vectors = activity_vectors(activities)
+    nodes = np.asarray(store._embeddings, dtype=np.float32)
+    nodes /= np.linalg.norm(nodes, axis=1, keepdims=True)
+    node_similarity = vectors @ nodes.T
+    del nodes
+    ranks = np.empty((len(activities), len(link_nodes)), dtype=np.float32)
+    for i, similarity in enumerate(node_similarity):
+        per_title = (similarity[link_nodes] * link_weights).sum(axis=1)
+        ranks[i] = np.clip(
+            (per_title - ACTIVITY_SIMILARITY_FLOOR) / (ACTIVITY_SIMILARITY_CEILING - ACTIVITY_SIMILARITY_FLOOR), 0, 1,
+        )
+    return soft_max_blend(ranks)
+
+
+def distance_scale(store):
+    import numpy as np
+
     center = np.median(store.pos, axis=0)
     scale = float(np.median(np.linalg.norm(store.pos - center, axis=1)))
     if not np.isfinite(scale) or scale <= 0:
         raise OSError("The Job Matrix does not have enough distinct positions for distance scoring.")
-    scores = np.zeros(len(title_positions), dtype=np.float32)
-    closest = np.full(len(title_positions), -np.inf, dtype=np.float32)
-    best = np.zeros(len(title_positions), dtype=np.int32)
-    distances = np.zeros(len(title_positions), dtype=np.float32)
-    for i, anchor in enumerate(anchors):
-        distance = np.linalg.norm(title_positions - anchor, axis=1)
-        similarity = 1.0 / (1.0 + distance / scale)
-        scores += similarity
-        better = similarity > closest
-        closest[better], best[better], distances[better] = similarity[better], i, distance[better]
-    return scores / len(anchors), best, distances
+    return scale
+
+
+def anchor_scores(anchors, title_positions, store):
+    import numpy as np
+
+    scale = distance_scale(store)
+    distances = np.stack([np.linalg.norm(title_positions - anchor, axis=1) for anchor in anchors])
+    score, best = soft_max_blend(1.0 / (1.0 + distances / scale))
+    return score, best, np.take_along_axis(distances, best[None, :], axis=0)[0].astype(np.float32)
+
+
+def soft_max_blend(similarities):
+    """Combine per-entry similarities (entries x titles) into one score per title.
+
+    The best entry dominates, other relevant entries add a small bonus, and weak ones never lower
+    the score, so a candidate with several unrelated directions is judged by the closest one.
+    """
+    import numpy as np
+
+    top = similarities.max(axis=0)
+    bonus = SOFTMAX_TEMPERATURE * np.log(np.exp((similarities - top) / SOFTMAX_TEMPERATURE).sum(axis=0))
+    return np.minimum(top + bonus, 1.0).astype(np.float32), similarities.argmax(axis=0).astype(np.int32)
 
 
 class MatrixStale(Exception):
@@ -466,6 +592,20 @@ def matrix_api(path, params):
 
 DATABASE_PATH = WEBSITE_DIR.parent / "The_Database" / "job_data.db"
 PAGE_SIZE = 25
+EXPORT_LIMIT = 1000  # most jobs one export may add to the career_op database# Work and activity weights apply when both sections exist; an empty section's weight moves to the other.
+WORK_WEIGHT, ACTIVITY_WEIGHT, TITLE_WEIGHT, QUALIFICATION_WEIGHT = 0.35, 0.35, 0.10, 0.20
+# Lower is closer to taking only the best work entry or activity; higher is closer to averaging them.
+SOFTMAX_TEMPERATURE = 0.08
+# Raw cosine between an activity description and a job title's matrix embedding: unrelated titles sit
+# near the floor and a strong match near the ceiling. Remeasure if the Job Matrix model changes.
+ACTIVITY_SIMILARITY_FLOOR, ACTIVITY_SIMILARITY_CEILING = 0.20, 0.60
+# Same idea for a posting's own full description: unrelated postings measure about 0.20 and strong matches 0.40-0.50.
+POSTING_ACTIVITY_FLOOR, POSTING_ACTIVITY_CEILING = 0.20, 0.50
+PREFETCH_MARGIN = 4 * PAGE_SIZE  # start scoring the next window when the page is this close to the end of one
+MATCH_WAIT_SECONDS = 15  # how long a request waits before answering "still working"
+MATCH_SESSION_LIMIT = 3
+MATCH_SESSION_TTL = 1800
+POSTING_VECTOR_CACHE_LIMIT = 30000
 ACTIVE_DAYS = 3
 # Posting-age filter: value -> SQL condition on the effective posting date.
 RECENT_DAYS = {"7d": 7, "14d": 14, "30d": 30}
@@ -876,108 +1016,558 @@ def search_jobs(params):
     }
 
 
-def match_resume_jobs(params):
+_match_sessions = {}  # search inputs -> MatchSession, least recently used first
+_match_builds = {}  # search inputs -> state of a step-1 ranking that is still running
+_match_lock = threading.Lock()
+_posting_vectors = {}  # posting id -> float16 embedding of its full description, oldest first
+_posting_vectors_lock = threading.Lock()
+_posting_embed_lock = threading.Lock()  # one embedding job at a time so windows do not compete for the CPU
+
+
+def run_posting_embedding_worker(descriptions, on_progress):
     import numpy as np
 
-    profile_id = params.get("profile", [""])[0]
+    threads = os.environ.get("RESUME_MATCHER_EMBED_THREADS", str(min(12, os.cpu_count() or 4)))
+    env = os.environ.copy()
+    env.update(
+        HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", RESUME_MATCHER_EMBED_THREADS=threads,
+        OMP_NUM_THREADS=threads, OPENBLAS_NUM_THREADS=threads,
+    )
+    python = os.environ.get("JOB_MATRIX_PYTHON") or title_model_python()
+    process = subprocess.Popen(
+        [python, str(CLUSTER_SCRIPT), "posting-embeddings"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+    )
+    output = []
+    reader = threading.Thread(target=lambda: output.append(process.stdout.read()), daemon=True)
+    reader.start()
+
+    def feed():
+        try:
+            process.stdin.write(json.dumps(descriptions).encode())
+            process.stdin.close()
+        except OSError:
+            pass
+
+    threading.Thread(target=feed, daemon=True).start()
+    messages = []
+    for line in process.stderr:
+        text = line.decode("utf-8", errors="replace").strip()
+        if text.startswith("progress "):
+            on_progress(int(text.split()[1]))
+        elif text:
+            messages.append(text)
+    process.wait()
+    reader.join()
+    if process.returncode:
+        raise OSError(f"Could not embed postings: {chr(10).join(messages)[-1500:]}")
+    try:
+        vectors = np.load(io.BytesIO(output[0]), allow_pickle=False)
+    except (ValueError, EOFError, IndexError) as error:
+        raise OSError("The posting embedding worker returned invalid data.") from error
+    if vectors.shape != (len(descriptions), vectors.shape[-1]) or not np.isfinite(vectors).all():
+        raise OSError("The posting embedding worker returned invalid embeddings.")
+    return vectors
+
+
+class MatchSession:
+    """Step 1 ranking for one set of search inputs, plus posting-level scores filled in window by window."""
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.window_state = {}
+        self.last_used = time.time()
+        self.members = {}
+
+    # ---- step 1 -------------------------------------------------------------------------------
+    @classmethod
+    def build(cls, profile, location, group_duplicates):
+        import numpy as np
+
+        self = cls()
+        self.profile = profile
+        self.activities = activities = profile.get("activities", [])
+        titles = list(dict.fromkeys(
+            title for title in (
+                [entry["title"] for entry in profile["experiences"]] + [entry["role"] for entry in activities]
+            ) if title.strip()
+        ))
+        where, args = "", []
+        if location:
+            condition, args = location_condition(location)
+            where = f"WHERE {condition}"
+        degree_columns = [degree_parser.DEGREE_COLUMNS[level] for level in degree_parser.DEGREE_LEVELS]
+        with sqlite3.connect(f"file:{DATABASE_PATH}?mode=ro", uri=True) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            has_metadata = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_posting_metadata'"
+            ).fetchone()
+            if has_metadata:
+                select = ", ".join(f"COALESCE(m.{column}, 0)" for column in degree_columns) + ", m.job_posting_id IS NULL"
+                join = "LEFT JOIN job_posting_metadata m ON m.job_posting_id = j.job_posting_id"
+            else:
+                select = ", ".join("0" for _ in degree_columns) + ", 1"
+                join = ""
+            rows = conn.execute(
+                f"SELECT j.job_posting_id, j.job_title, {select}, j.company_id FROM job_postings j {join} {where}", args
+            ).fetchall()
+            total = self.total = len(rows)
+            if not rows:
+                self.groups_total = 0
+                return self
+            lookup, vectors = load_title_index()
+            indexes = []
+            missing = set()
+            for row in rows:
+                title = row["job_title"]
+                if not title or not title.strip():
+                    indexes.append(-1)
+                elif title not in lookup:
+                    missing.add(title)
+                    indexes.append(-1)
+                else:
+                    indexes.append(lookup[title])
+            if missing:
+                raise TitleIndexUnavailable(
+                    f"Title index is missing {len(missing):,} titles in this search. Update the title index."
+                )
+            if titles:
+                title_scores, title_best, exact = score_title_index(titles, vectors)
+            else:
+                title_scores = np.zeros(len(vectors), dtype=np.float32)
+                title_best, exact = np.zeros(len(vectors), dtype=np.int32), []
+            store = self.store = matrix_store()
+            positions, estimated, link_nodes, link_weights = cluster_title_positions(store, vectors)
+            self.anchors = self.cluster = self.cluster_best = self.cluster_distance = None
+            if profile["experiences"]:
+                self.anchors = cluster_anchors(conn, profile, titles, exact, lookup, positions, store)
+                self.cluster, self.cluster_best, self.cluster_distance = anchor_scores(self.anchors, positions, store)
+            self.activity_vectors = self.activity = self.activity_best = None
+            if activities:
+                self.activity, self.activity_best = activity_scores(activities, link_nodes, link_weights, store)
+                self.activity_vectors = activity_vectors(activities)
+        self.titles, self.title_scores, self.title_best, self.title_estimated = titles, title_scores, title_best, estimated
+        self.scale = distance_scale(store)
+        self.work_weight = WORK_WEIGHT + (ACTIVITY_WEIGHT if self.activity is None else 0.0)
+        self.activity_weight = ACTIVITY_WEIGHT + (WORK_WEIGHT if self.cluster is None else 0.0)
+        self.title_indexes = title_indexes = np.asarray(indexes, dtype=np.int64)
+        valid = title_indexes >= 0
+        self.mentions = np.asarray([tuple(row)[2:2 + len(degree_columns)] for row in rows], dtype=np.int8)
+        self.unparsed = int(sum(row[2 + len(degree_columns)] for row in rows))
+        self.held, self.implied = degree_parser.degree_credit(profile.get("education"))
+        held_columns = [degree_parser.DEGREE_LEVELS.index(level) for level in self.held]
+        implied_columns = [degree_parser.DEGREE_LEVELS.index(level) for level in self.implied]
+        if held_columns:
+            share = self.mentions[:, held_columns].sum(axis=1) / len(held_columns)
+            implied_hit = (
+                self.mentions[:, implied_columns].any(axis=1) if implied_columns else np.zeros(total, dtype=bool)
+            )
+            self.qualification = np.where(share > 0, share, 0.5 * implied_hit).astype(np.float32)
+        else:
+            self.qualification = np.zeros(total, dtype=np.float32)
+        row_scores = np.full(total, -np.inf, dtype=np.float32)
+        row_scores[valid] = (
+            TITLE_WEIGHT * np.clip(title_scores[title_indexes[valid]], -1, 1)
+            + QUALIFICATION_WEIGHT * self.qualification[valid]
+        )
+        if self.cluster is not None:
+            row_scores[valid] += self.work_weight * self.cluster[title_indexes[valid]]
+        if self.activity is not None:
+            row_scores[valid] += self.activity_weight * self.activity[title_indexes[valid]]
+        self.ids = ids = np.asarray([row["job_posting_id"] for row in rows], dtype=np.int64)
+        order = np.lexsort((-ids, -row_scores))
+        self.group_ids = None
+        if group_duplicates:
+            # Postings from one company with the same title collapse into one result.
+            seen = {}
+            company_column = 2 + len(degree_columns) + 1
+            self.group_ids = group_ids = np.fromiter(
+                (
+                    seen.setdefault(
+                        (row[company_column], row["job_title"].strip().lower())
+                        if row["job_title"].strip() else row["job_posting_id"], len(seen),
+                    )
+                    for row in rows
+                ),
+                dtype=np.int64, count=total,
+            )
+            _, first = np.unique(group_ids[order], return_index=True)
+            self.leaders = order[np.sort(first)]
+            sizes = np.bincount(group_ids)[group_ids[self.leaders]]
+        else:
+            self.leaders = order
+            sizes = np.ones(len(order), dtype=np.int64)
+        self.groups_total = len(self.leaders)
+        # Windows hold about WINDOW_SIZE postings; a group stays whole in the window where it first appears.
+        starts, first_leader, self.leader_window = np.unique(
+            (np.cumsum(sizes) - sizes) // WINDOW_SIZE, return_index=True, return_inverse=True,
+        )
+        bounds = list(first_leader) + [self.groups_total]
+        self.windows = [(int(bounds[i]), int(bounds[i + 1])) for i in range(len(first_leader))]
+        self.final = row_scores.copy()
+        self.scored = np.zeros(total, dtype=bool)
+        self.post_work = np.zeros(total, dtype=np.float32)
+        self.post_work_best = np.zeros(total, dtype=np.int32)
+        self.post_work_distance = np.zeros(total, dtype=np.float32)
+        self.post_activity = np.zeros(total, dtype=np.float32)
+        self.post_activity_best = np.zeros(total, dtype=np.int32)
+        return self
+
+    # ---- step 2: windows ----------------------------------------------------------------------
+    def start_window(self, window):
+        """Begin scoring a window in the background unless it is already running or finished."""
+        with self.cond:
+            if window in self.window_state:
+                return
+            self.window_state[window] = {"status": "running", "done": 0, "total": 0, "error": None}
+        threading.Thread(target=self._run_window, args=(window,), daemon=True).start()
+
+    def _run_window(self, window):
+        state = self.window_state[window]
+        try:
+            with _posting_embed_lock:
+                self._score_window(window, state)
+            state["status"] = "done"
+        except Exception as error:
+            state["error"] = error
+            state["status"] = "error"
+        with self.cond:
+            self.cond.notify_all()
+
+    def wait_for(self, windows, timeout):
+        """Block until the windows are scored. False on timeout; a failed window raises its error."""
+        deadline = time.time() + timeout
+        for window in windows:
+            self.start_window(window)
+        with self.cond:
+            while True:
+                failed = next((w for w in windows if self.window_state[w]["status"] == "error"), None)
+                if failed is not None:
+                    error = self.window_state.pop(failed)["error"]
+                    raise error
+                if all(self.window_state[w]["status"] == "done" for w in windows):
+                    return True
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return False
+                self.cond.wait(min(remaining, 1.0))
+
+    def progress(self, windows):
+        window = next((w for w in windows if self.window_state[w]["status"] != "done"), windows[0])
+        state = self.window_state[window]
+        return {
+            "window": window + 1, "windows": len(self.windows),
+            "done": state["done"], "total": state["total"],
+            "first_rank": sum(e - s for s, e in self.windows[:window]) + 1,
+        }
+
+    def _posting_vectors(self, positions, state):
+        """Full-description embeddings for the given postings; cached by posting id."""
+        import numpy as np
+
+        ids = [int(self.ids[p]) for p in positions]
+        with _posting_vectors_lock:
+            missing = [i for i in ids if i not in _posting_vectors]
+        if missing:
+            descriptions = {}
+            with sqlite3.connect(f"file:{DATABASE_PATH}?mode=ro", uri=True) as conn:
+                for start in range(0, len(missing), 500):
+                    chunk = missing[start:start + 500]
+                    descriptions.update(conn.execute(
+                        f"SELECT job_posting_id, job_description FROM job_postings WHERE job_posting_id IN ({','.join('?' for _ in chunk)})",
+                        chunk,
+                    ))
+            texts = [(i, text) for i, text in descriptions.items() if isinstance(text, str) and text.strip()]
+            state["total"] = len(texts)
+            if texts:
+                vectors = run_posting_embedding_worker(
+                    [text for _, text in texts], lambda done: state.update(done=done),
+                )
+                vectors = (vectors / np.linalg.norm(vectors, axis=1, keepdims=True)).astype(np.float16)
+                with _posting_vectors_lock:
+                    for (posting_id, _), vector in zip(texts, vectors):
+                        _posting_vectors[posting_id] = vector
+                    while len(_posting_vectors) > POSTING_VECTOR_CACHE_LIMIT:
+                        _posting_vectors.pop(next(iter(_posting_vectors)))
+        with _posting_vectors_lock:
+            found = [_posting_vectors.get(i) for i in ids]
+        has = np.asarray([vector is not None for vector in found], dtype=bool)
+        if not has.any():
+            return has, np.empty((0, 0), dtype=np.float32)
+        matrix = np.stack([vector for vector in found if vector is not None]).astype(np.float32)
+        return has, matrix / np.linalg.norm(matrix, axis=1, keepdims=True)
+
+    def _score_window(self, window, state):
+        import numpy as np
+
+        start, end = self.windows[window]
+        leaders = self.leaders[start:end]
+        if self.group_ids is not None:
+            positions = np.flatnonzero(np.isin(self.group_ids, self.group_ids[leaders]))
+        else:
+            positions = np.sort(leaders)
+        eligible = positions[self.title_indexes[positions] >= 0]
+        has, vectors = self._posting_vectors(eligible, state)
+        scored = eligible[has]
+        if len(scored):
+            indexes = self.title_indexes[scored]
+            score = (
+                TITLE_WEIGHT * np.clip(self.title_scores[indexes], -1, 1)
+                + QUALIFICATION_WEIGHT * self.qualification[scored]
+            )
+            if self.anchors is not None:
+                folder = str(CLUSTER_SCRIPT.parent)
+                if folder not in sys.path:
+                    sys.path.insert(0, folder)
+                from cluster_matching import interpolate_positions
+                placed = interpolate_positions(vectors, self.store._embeddings, self.store.pos)
+                distances = np.stack([np.linalg.norm(placed - anchor, axis=1) for anchor in self.anchors])
+                work, work_best = soft_max_blend(1.0 / (1.0 + distances / self.scale))
+                self.post_work[scored], self.post_work_best[scored] = work, work_best
+                self.post_work_distance[scored] = np.take_along_axis(distances, work_best[None, :], axis=0)[0]
+                score += self.work_weight * work
+            if self.activity_vectors is not None:
+                similarity = self.activity_vectors @ vectors.T
+                similarity = np.clip(
+                    (similarity - POSTING_ACTIVITY_FLOOR) / (POSTING_ACTIVITY_CEILING - POSTING_ACTIVITY_FLOOR), 0, 1,
+                )
+                activity, activity_best = soft_max_blend(similarity.astype(np.float32))
+                self.post_activity[scored], self.post_activity_best[scored] = activity, activity_best
+                score += self.activity_weight * activity
+            self.final[scored] = score
+            self.scored[scored] = True
+        # Re-sort inside the window only; earlier windows are never touched.
+        by_score = positions[np.lexsort((-self.ids[positions], -self.final[positions]))]
+        if self.group_ids is None:
+            new_leaders = by_score
+        else:
+            members = {}
+            for position in by_score:
+                members.setdefault(int(self.group_ids[position]), []).append(int(position))
+            new_leaders = np.asarray([group[0] for group in members.values()], dtype=self.leaders.dtype)
+            self.members.update(members)
+        self.leaders[start:end] = new_leaders
+
+    # ---- serving pages ------------------------------------------------------------------------
+    def page(self, page):
+        pages = max(1, -(-self.groups_total // PAGE_SIZE))
+        page = min(page, pages)
+        jobs = self.jobs(self.leaders[(page - 1) * PAGE_SIZE:page * PAGE_SIZE])
+        return {
+            "total": self.groups_total, "total_postings": self.total, "page": page, "pages": pages, "jobs": jobs,
+            "unparsed_degrees": self.unparsed,
+            "windows": {
+                "size": WINDOW_SIZE, "count": len(self.windows),
+                "scored": sum(state["status"] == "done" for state in self.window_state.values()),
+                "scoring_next": any(state["status"] == "running" for state in self.window_state.values()),
+            },
+        }
+
+    def jobs(self, chosen):
+        """Result dicts for the given leader positions, in order."""
+        import numpy as np
+
+        groups = [self.members.get(int(self.group_ids[p]), [int(p)]) if self.group_ids is not None else [int(p)] for p in chosen]
+        leader_ids = [int(self.ids[p]) for p in chosen]
+        selected_ids = sorted({int(self.ids[m]) for group in groups for m in group})
+        placeholders = lambda values: ",".join("?" for _ in values)
+        with sqlite3.connect(f"file:{DATABASE_PATH}?mode=ro", uri=True) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            by_id = {row["id"]: dict(row) for row in conn.execute(
+                f"""SELECT j.job_posting_id AS id, j.job_title AS title, c.slug_name AS company,
+                           j.published_date, j.last_scanned, j.employment_type, j.job_remote,
+                           j.compensation_summary, j.job_url, j.job_description AS description, j.created_at, s.ats_vendor
+                    FROM job_postings j LEFT JOIN companies c ON c.company_id = j.company_id
+                    LEFT JOIN sources s ON s.source_id =
+                        (SELECT MAX(source_id) FROM sources WHERE company_id = j.company_id)
+                    WHERE j.job_posting_id IN ({placeholders(leader_ids)})""", leader_ids,
+            )}
+            posting_info = {}
+            if self.group_ids is not None:
+                for row in conn.execute(
+                    f"SELECT job_posting_id, job_url, published_date, last_scanned FROM job_postings WHERE job_posting_id IN ({placeholders(selected_ids)})",
+                    selected_ids,
+                ):
+                    posting_info[row["job_posting_id"]] = dict(row)
+            locations = {}
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='locations'").fetchone():
+                columns = {row["name"] for row in conn.execute("PRAGMA table_info(locations)")}
+                remote = "is_remote" if "is_remote" in columns else "0 AS is_remote"
+                hybrid = "is_hybrid" if "is_hybrid" in columns else "0 AS is_hybrid"
+                for row in conn.execute(
+                    f"""SELECT DISTINCT job_posting_id, city_name, state_abbv, country, {remote}, {hybrid}
+                        FROM locations WHERE job_posting_id IN ({placeholders(selected_ids)})
+                        ORDER BY country, state_abbv, city_name""", selected_ids,
+                ):
+                    locations.setdefault(row["job_posting_id"], []).append(
+                        {field: row[field] for field in ("city_name", "state_abbv", "country", "is_remote", "is_hybrid")}
+                    )
+        jobs = []
+        for position, group in zip(chosen, groups):
+            position = int(position)
+            job = by_id.get(int(self.ids[position]))
+            if job is None:
+                continue
+            index = int(self.title_indexes[position])
+            valid = index >= 0
+            from_posting = bool(self.scored[position])
+            job["score"] = float(self.final[position]) if valid else None
+            job["score_basis"] = "posting" if from_posting else "title"
+            job["title_score"] = float(np.clip(self.title_scores[index], -1, 1)) if valid else None
+            has_work = valid and self.cluster is not None
+            has_activity = valid and self.activity is not None
+            if from_posting:
+                work, work_best = self.post_work[position], self.post_work_best[position]
+                work_distance = self.post_work_distance[position]
+                activity, activity_best = self.post_activity[position], self.post_activity_best[position]
+            elif valid:
+                work = self.cluster[index] if self.cluster is not None else None
+                work_best = self.cluster_best[index] if self.cluster is not None else None
+                work_distance = self.cluster_distance[index] if self.cluster is not None else None
+                activity = self.activity[index] if self.activity is not None else None
+                activity_best = self.activity_best[index] if self.activity is not None else None
+            job["cluster_score"] = float(work) if has_work else None
+            job["cluster_distance"] = float(work_distance) if has_work else None
+            job["cluster_matched_title"] = self.profile["experiences"][int(work_best)]["title"] if has_work else None
+            job["activity_score"] = float(activity) if has_activity else None
+            job["activity_matched_name"] = self.activities[int(activity_best)]["name"] if has_activity else None
+            job["position_estimated"] = bool(self.title_estimated[index]) if valid and not from_posting else False
+            job["matched_title"] = self.titles[int(self.title_best[index])] if valid and self.titles else None
+            job["qualification_score"] = float(self.qualification[position]) if valid else None
+            mention = lambda level: self.mentions[position, degree_parser.DEGREE_LEVELS.index(level)]
+            job["degrees_held"] = [degree_parser.DEGREE_LABELS[level] for level in self.held]
+            job["degrees_matched"] = [degree_parser.DEGREE_LABELS[level] for level in self.held if mention(level)]
+            job["degrees_implied_matched"] = [degree_parser.DEGREE_LABELS[level] for level in self.implied if mention(level)]
+            job["degrees_mentioned"] = [degree_parser.DEGREE_LABELS[level] for level in degree_parser.DEGREE_LEVELS if mention(level)]
+            job["duplicate_count"] = len(group)
+            if self.group_ids is None:
+                job["locations"] = locations.get(job["id"], [])
+                job["postings"] = []
+            else:
+                job["locations"] = list({
+                    json.dumps(place, sort_keys=True): place
+                    for member in group for place in locations.get(int(self.ids[member]), [])
+                }.values())
+                job["postings"] = [
+                    {**posting_info[int(self.ids[member])], "id": int(self.ids[member]),
+                     "locations": locations.get(int(self.ids[member]), [])}
+                    for member in group
+                ] if len(group) > 1 else []
+            jobs.append(job)
+        return jobs
+
+
+def _build_session(key, build, profile, location, group_duplicates):
+    try:
+        session = MatchSession.build(profile, location, group_duplicates)
+        with _match_lock:
+            for other in [k for k in _match_sessions if k[0] == key[0]]:
+                del _match_sessions[other]  # an older version of this candidate's search is out of date
+            _match_sessions[key] = session
+            while len(_match_sessions) > MATCH_SESSION_LIMIT:
+                del _match_sessions[next(iter(_match_sessions))]
+            _match_builds.pop(key, None)
+    except Exception as error:
+        build["error"] = error
+    build["event"].set()
+
+
+def get_match_session(profile, location, group_duplicates):
+    """The ranked session for these inputs, or None while step 1 is still running."""
+    lookup, vectors = load_title_index()
+    store = matrix_store()
+    with sqlite3.connect(f"file:{DATABASE_PATH}?mode=ro", uri=True) as conn:
+        newest = conn.execute("SELECT MAX(job_posting_id) FROM job_postings").fetchone()[0]
+    key = (
+        profile["id"], profile["version"], location, group_duplicates, store.version,
+        _title_index_cache["stamp"], newest,
+    )
+    with _match_lock:
+        now = time.time()
+        for stale in [k for k, session in _match_sessions.items() if now - session.last_used > MATCH_SESSION_TTL]:
+            del _match_sessions[stale]
+        session = _match_sessions.get(key)
+        if session is not None:
+            session.last_used = now
+            _match_sessions[key] = _match_sessions.pop(key)
+            return session
+        build = _match_builds.get(key)
+        if build is None:
+            build = _match_builds[key] = {"event": threading.Event(), "error": None}
+            threading.Thread(
+                target=_build_session, args=(key, build, profile, location, group_duplicates), daemon=True,
+            ).start()
+    build["event"].wait(MATCH_WAIT_SECONDS)
+    if not build["event"].is_set():
+        return None
+    if build["error"] is not None:
+        with _match_lock:
+            _match_builds.pop(key, None)
+        raise build["error"]
+    with _match_lock:
+        return _match_sessions.get(key)
+
+
+def match_session_for(profile_id, location, group_duplicates):
     with _resume_lock:
         profile = next((item for item in load_resume_profiles() if item["id"] == profile_id), None)
     if profile is None:
         raise ValueError("Select an existing candidate profile.")
-    titles = list(dict.fromkeys(entry["title"] for entry in profile["experiences"] if entry["title"].strip()))
-    if not titles:
-        raise ValueError("Add at least one work experience title to this profile.")
+    if not profile["experiences"] and not profile.get("activities", []):
+        raise ValueError("Add at least one work experience or project / activity to this profile.")
+    if location:
+        location_condition(location)
+    return profile, get_match_session(profile, location, group_duplicates)
+
+
+def export_resume_jobs(data):
+    """Add the top `count` ranked jobs to the career_op database once their blocks are fully scored."""
+    count = data.get("count")
+    if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= EXPORT_LIMIT:
+        raise ValueError(f"Number of jobs must be a whole number from 1 to {EXPORT_LIMIT}.")
+    location = data.get("location", "")
+    if not isinstance(location, str):
+        raise ValueError("Invalid location filter.")
+    profile, session = match_session_for(str(data.get("profile", "")), location, data.get("duplicates") is not True)
+    if session is None:
+        return {"pending": True, "stage": "ranking", "message": "Ranking all postings against the candidate profile…"}
+    count = min(count, session.groups_total)
+    if not count:
+        return {"added": 0, "skipped": 0, "requested": 0, "total_in_database": career_op_export.export_jobs([], profile["name"])["total_in_database"]}
+    # Every block holding a top-`count` result must be scored against full descriptions before ranks are final.
+    needed = sorted({int(w) for w in session.leader_window[:count]})
+    if not session.wait_for(needed, MATCH_WAIT_SECONDS):
+        return {"pending": True, "stage": "scoring", **session.progress(needed)}
+    jobs = session.jobs(session.leaders[:count])
+    return {**career_op_export.export_jobs(jobs, profile["name"]), "requested": count}
+
+
+def match_resume_jobs(params):
+    profile_id = params.get("profile", [""])[0]
     try:
         page = max(1, int(params.get("page", ["1"])[0]))
     except ValueError as error:
         raise ValueError("Page must be a positive number.") from error
-    where, args = "", []
+    group_duplicates = params.get("duplicates", ["0"])[0] != "1"
     location = params.get("location", [""])[0]
-    if location:
-        condition, args = location_condition(location)
-        where = f"WHERE {condition}"
-
-    with sqlite3.connect(f"file:{DATABASE_PATH}?mode=ro", uri=True) as conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute("BEGIN")
-        rows = conn.execute(f"SELECT j.job_posting_id, j.job_title FROM job_postings j {where}", args).fetchall()
-        total = len(rows)
-        pages = max(1, -(-total // PAGE_SIZE))
-        page = min(page, pages)
-        if not rows:
-            return {"total": 0, "page": page, "pages": pages, "jobs": []}
-        lookup, vectors = load_title_index()
-        indexes = []
-        missing = set()
-        for row in rows:
-            title = row["job_title"]
-            if not title or not title.strip():
-                indexes.append(-1)
-            elif title not in lookup:
-                missing.add(title)
-                indexes.append(-1)
-            else:
-                indexes.append(lookup[title])
-        if missing:
-            raise TitleIndexUnavailable(
-                f"Title index is missing {len(missing):,} titles in this search. Update the title index."
-            )
-        title_scores, best, exact = score_title_index(titles, vectors)
-        store = matrix_store()
-        positions, estimated = cluster_title_positions(store, vectors)
-        cluster, cluster_best, distances = cluster_scores(conn, profile, titles, exact, lookup, positions, store)
-        title_indexes = np.asarray(indexes, dtype=np.int64)
-        row_scores = np.full(total, -np.inf, dtype=np.float32)
-        valid = title_indexes >= 0
-        row_scores[valid] = (
-            0.5 * np.clip(title_scores[title_indexes[valid]], -1, 1)
-            + 0.5 * cluster[title_indexes[valid]]
-        )
-        ids = np.asarray([row["job_posting_id"] for row in rows], dtype=np.int64)
-        order = np.lexsort((-ids, -row_scores))
-        chosen = order[(page - 1) * PAGE_SIZE:page * PAGE_SIZE]
-        selected_ids = ids[chosen].tolist()
-        job_rows = conn.execute(
-            f"""SELECT j.job_posting_id AS id, j.job_title AS title, c.slug_name AS company,
-                       j.published_date, j.last_scanned, j.employment_type, j.job_remote,
-                       j.compensation_summary, j.job_url, j.job_description AS description, s.ats_vendor
-                FROM job_postings j LEFT JOIN companies c ON c.company_id = j.company_id
-                LEFT JOIN sources s ON s.source_id =
-                    (SELECT MAX(source_id) FROM sources WHERE company_id = j.company_id)
-                WHERE j.job_posting_id IN ({','.join('?' for _ in selected_ids)})""",
-            selected_ids,
-        ).fetchall()
-        by_id = {row["id"]: dict(row) for row in job_rows}
-        has_locations = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='locations'"
-        ).fetchone()
-        locations = {}
-        if has_locations:
-            columns = {row["name"] for row in conn.execute("PRAGMA table_info(locations)")}
-            remote = "is_remote" if "is_remote" in columns else "0 AS is_remote"
-            hybrid = "is_hybrid" if "is_hybrid" in columns else "0 AS is_hybrid"
-            for row in conn.execute(
-                f"""SELECT DISTINCT job_posting_id, city_name, state_abbv, country, {remote}, {hybrid}
-                    FROM locations WHERE job_posting_id IN ({','.join('?' for _ in selected_ids)})
-                    ORDER BY country, state_abbv, city_name""", selected_ids,
-            ):
-                locations.setdefault(row["job_posting_id"], []).append(
-                    {field: row[field] for field in ("city_name", "state_abbv", "country", "is_remote", "is_hybrid")}
-                )
-        jobs = []
-        for position in chosen:
-            job = by_id[int(ids[position])]
-            index = title_indexes[position]
-            job["score"] = float(row_scores[position]) if index >= 0 else None
-            job["title_score"] = float(np.clip(title_scores[index], -1, 1)) if index >= 0 else None
-            job["cluster_score"] = float(cluster[index]) if index >= 0 else None
-            job["cluster_distance"] = float(distances[index]) if index >= 0 else None
-            job["cluster_matched_title"] = profile["experiences"][int(cluster_best[index])]["title"] if index >= 0 else None
-            job["position_estimated"] = bool(estimated[index]) if index >= 0 else None
-            job["matched_title"] = titles[int(best[index])] if index >= 0 else None
-            job["locations"] = locations.get(job["id"], [])
-            jobs.append(job)
-    return {"total": total, "page": page, "pages": pages, "jobs": jobs}
+    _, session = match_session_for(profile_id, location, group_duplicates)
+    if session is None:
+        return {"pending": True, "stage": "ranking", "message": "Ranking all postings against the candidate profile…"}
+    if not session.groups_total:
+        return {"total": 0, "total_postings": 0, "page": 1, "pages": 1, "jobs": []}
+    pages = max(1, -(-session.groups_total // PAGE_SIZE))
+    page = min(page, pages)
+    start = (page - 1) * PAGE_SIZE
+    stop = min(start + PAGE_SIZE, session.groups_total)
+    needed = sorted({int(w) for w in session.leader_window[start:stop]})
+    if not session.wait_for(needed, MATCH_WAIT_SECONDS):
+        return {"pending": True, "stage": "scoring", **session.progress(needed)}
+    last = needed[-1]
+    if last + 1 < len(session.windows) and session.windows[last][1] - stop <= PREFETCH_MARGIN:
+        session.start_window(last + 1)
+    return session.page(page)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1174,6 +1764,28 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as error:
                 self.send_bytes(400, json.dumps({"error": str(error)}).encode(), "application/json")
             except OSError as error:
+                self.send_bytes(500, json.dumps({"error": str(error)}).encode(), "application/json")
+        elif url.path == "/api/resume-export":
+            try:
+                if not self.resume_local_host():
+                    raise ValueError("Resume matching is available only on localhost.")
+                origin = self.headers.get("Origin")
+                if origin and origin != f"http://{self.headers.get('Host')}":
+                    raise ValueError("Requests must originate from this website.")
+                if self.headers.get_content_type() != "application/json":
+                    raise ValueError("Content-Type must be application/json.")
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 64 * 1024:
+                    raise ValueError("Request body must be between 1 byte and 64 KB.")
+                data = json.loads(self.rfile.read(length).decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("Request body must be a JSON object.")
+                self.send_bytes(200, json.dumps(export_resume_jobs(data)).encode(), "application/json")
+            except (ValueError, UnicodeDecodeError) as error:
+                self.send_bytes(400, json.dumps({"error": str(error)}).encode(), "application/json")
+            except TitleIndexUnavailable as error:
+                self.send_bytes(409, json.dumps({"error": str(error)}).encode(), "application/json")
+            except (OSError, sqlite3.Error) as error:
                 self.send_bytes(500, json.dumps({"error": str(error)}).encode(), "application/json")
         elif url.path == "/api/resume-profiles":
             try:

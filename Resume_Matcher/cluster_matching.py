@@ -15,12 +15,14 @@ sys.path.insert(0, str(ROOT.parent / "Job_Matrix"))
 import job_matrix
 import title_index
 
+LINK_COUNT = 8
 
-def interpolate_positions(queries, reference_vectors, reference_positions, k=8):
+
+def interpolation_links(queries, reference_vectors, k=8):
+    """Nearest reference nodes for each query and their normalised blend weights."""
     queries = np.asarray(queries, dtype=np.float32)
     references = np.asarray(reference_vectors, dtype=np.float32)
-    positions = np.asarray(reference_positions, dtype=np.float32)
-    if not len(references) or len(references) != len(positions):
+    if not len(references):
         raise ValueError("The Job Matrix has no valid reference points.")
     if queries.ndim != 2 or references.ndim != 2 or queries.shape[1] != references.shape[1]:
         raise ValueError("Embedding dimensions do not match the Job Matrix.")
@@ -31,15 +33,23 @@ def interpolate_positions(queries, reference_vectors, reference_positions, k=8):
     references = references / norms[:, None]
     queries = queries / query_norms[:, None]
     k = min(k, len(references))
-    result = np.empty((len(queries), 3), dtype=np.float32)
+    indexes = np.empty((len(queries), k), dtype=np.int32)
+    weights = np.empty((len(queries), k), dtype=np.float32)
     for start in range(0, len(queries), 512):
         similarities = queries[start:start + 512] @ references.T
         top = np.argpartition(-similarities, k - 1, axis=1)[:, :k]
-        weights = np.maximum(np.take_along_axis(similarities, top, axis=1), 1e-3) ** 4
-        result[start:start + len(top)] = (
-            (positions[top] * weights[:, :, None]).sum(axis=1) / weights.sum(axis=1)[:, None]
-        )
-    return result
+        raw = np.maximum(np.take_along_axis(similarities, top, axis=1), 1e-3) ** 4
+        indexes[start:start + len(top)] = top
+        weights[start:start + len(top)] = raw / raw.sum(axis=1, keepdims=True)
+    return indexes, weights
+
+
+def interpolate_positions(queries, reference_vectors, reference_positions, k=8):
+    positions = np.asarray(reference_positions, dtype=np.float32)
+    if len(reference_vectors) != len(positions):
+        raise ValueError("The Job Matrix has no valid reference points.")
+    indexes, weights = interpolation_links(queries, reference_vectors, k)
+    return (positions[indexes] * weights[:, :, None]).sum(axis=1)
 
 
 def title_positions(index_path, matrix_folder):
@@ -59,6 +69,9 @@ def title_positions(index_path, matrix_folder):
         count = conn.execute("SELECT COUNT(*) FROM titles").fetchone()[0]
         result = np.empty((count, 3), dtype=np.float32)
         estimated = np.empty(count, dtype=bool)
+        link_k = min(LINK_COUNT, len(nodes))
+        link_nodes = np.zeros((count, link_k), dtype=np.int32)
+        link_weights = np.zeros((count, link_k), dtype=np.float32)
         cursor = conn.execute("SELECT title, embedding FROM titles ORDER BY rowid")
         cache = {}
         offset = 0
@@ -70,6 +83,8 @@ def title_positions(index_path, matrix_folder):
                 if node is not None:
                     result[offset + i] = positions[node]
                     estimated[offset + i] = False
+                    link_nodes[offset + i, 0] = node
+                    link_weights[offset + i, 0] = 1.0
                 else:
                     vector = np.frombuffer(raw, dtype="<f2")
                     if vector.shape != (title_index.DIMENSIONS,):
@@ -77,12 +92,14 @@ def title_positions(index_path, matrix_folder):
                     unknown_vectors.append(vector)
                     unknown_indexes.append(offset + i)
             if unknown_indexes:
-                result[unknown_indexes] = interpolate_positions(
-                    np.asarray(unknown_vectors), node_vectors, positions,
+                unknown = np.asarray(unknown_vectors)
+                result[unknown_indexes] = interpolate_positions(unknown, node_vectors, positions)
+                link_nodes[unknown_indexes], link_weights[unknown_indexes] = interpolation_links(
+                    unknown, node_vectors, link_k,
                 )
                 estimated[unknown_indexes] = True
             offset += len(rows)
-    return result, estimated
+    return result, estimated, link_nodes, link_weights
 
 
 def experience_embeddings(descriptions):
@@ -104,9 +121,30 @@ def experience_embeddings(descriptions):
     return vectors
 
 
+def posting_embeddings(descriptions):
+    """Embed full posting descriptions one at a time (no padding, no truncation), reporting progress."""
+    import torch
+    from sentence_transformers import SentenceTransformer
+
+    if not isinstance(descriptions, list) or not all(isinstance(text, str) and text.strip() for text in descriptions):
+        raise ValueError("Each posting needs a non-empty description.")
+    if not descriptions:
+        return np.empty((0, 0), dtype=np.float32)
+    torch.set_num_threads(int(os.environ.get("RESUME_MATCHER_EMBED_THREADS", min(12, os.cpu_count() or 4))))
+    model = SentenceTransformer(job_matrix.MODEL_NAME, local_files_only=True, device="cpu")
+    vectors = []
+    for done, text in enumerate(descriptions, start=1):
+        vectors.append(model.encode([text], batch_size=1, normalize_embeddings=True, show_progress_bar=False)[0])
+        print(f"progress {done} {len(descriptions)}", file=sys.stderr, flush=True)
+    vectors = np.asarray(vectors, dtype=np.float32)
+    if not np.isfinite(vectors).all():
+        raise ValueError("The Job Matrix model returned invalid embeddings.")
+    return vectors
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["title-positions", "experience-embeddings"])
+    parser.add_argument("command", choices=["title-positions", "experience-embeddings", "posting-embeddings"])
     parser.add_argument("--index", type=Path)
     parser.add_argument("--matrix", type=Path)
     args = parser.parse_args()
@@ -115,10 +153,12 @@ def main():
     if args.command == "title-positions":
         if args.index is None or args.matrix is None:
             parser.error("--index and --matrix are required")
-        positions, estimated = title_positions(args.index, args.matrix)
         output = io.BytesIO()
-        np.save(output, positions, allow_pickle=False)
-        np.save(output, estimated, allow_pickle=False)
+        for array in title_positions(args.index, args.matrix):
+            np.save(output, array, allow_pickle=False)
+    elif args.command == "posting-embeddings":
+        output = io.BytesIO()
+        np.save(output, posting_embeddings(json.load(sys.stdin)), allow_pickle=False)
     else:
         output = io.BytesIO()
         np.save(output, experience_embeddings(json.load(sys.stdin)), allow_pickle=False)

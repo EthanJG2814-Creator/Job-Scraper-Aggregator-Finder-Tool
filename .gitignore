@@ -48,3 +48,6 @@ Resume_Matcher/data/
 
 # job matrix data creation
 Job_Matrix/data/
+
+# Export database handed to Career Ops
+career_op/

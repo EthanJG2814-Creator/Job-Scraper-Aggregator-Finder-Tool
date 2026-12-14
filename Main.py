@@ -120,6 +120,23 @@ def run_scrapers():
     print("Finished location parser for all vendors", flush=True)
 
 
+def update_degree_metadata():
+    """Flag the degrees mentioned by new postings. A failure here never fails the scrape."""
+    print("\nParsing degrees in job descriptions", flush=True)
+    result = subprocess.run(
+        [sys.executable, "-u", "-m", "Resume_Matcher.degree_parser"], cwd=PROJECT_ROOT
+    )
+    if result.returncode:
+        print(
+            f"Degree parser failed with exit code {result.returncode}; "
+            "the scrape itself completed.",
+            file=sys.stderr,
+            flush=True,
+        )
+    else:
+        print("Finished degree parser", flush=True)
+
+
 def matrix_python():
     """Interpreter with the Job Matrix libraries: JOB_MATRIX_PYTHON, else the embedding-models venv."""
     candidates = []
@@ -170,6 +187,11 @@ def main():
         action="store_true",
         help="Do not refresh the Job Matrix after the scrapers finish.",
     )
+    parser.add_argument(
+        "--skip-degrees",
+        action="store_true",
+        help="Do not parse degrees from job descriptions after the scrapers finish.",
+    )
     args = parser.parse_args()
 
     try:
@@ -177,6 +199,8 @@ def main():
 
         if not args.init_only:
             run_scrapers()
+            if not args.skip_degrees:
+                update_degree_metadata()
             if not args.skip_matrix:
                 update_job_matrix()
 
@@ -208,4 +232,7 @@ if __name__ == "__main__":
     # python -m Main
 
     # to execute the main file, without the matrix
-    # python Main.py --skip-matrix 
+    # python Main.py --skip-matrix
+
+    # to execute the main file, without parsing degrees from descriptions
+    # python Main.py --skip-degrees 

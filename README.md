@@ -1,5 +1,5 @@
 ![Preview of the job search website](images/job-search-preview.png)
-![Preview of the job stats](images/job-stats-prev.png)
+![Preview of the job stats](images/Job-stats-prev.png)
 
 
 # Introduction 
@@ -64,12 +64,19 @@ The Workday implementation is separate because its listings are paginated and
 its endpoints may rate-limit requests. It retrieves pages for each company,
 fetches details for previously unseen postings, and writes completed page
 batches as it goes. This bounds how much job-description data needs to remain
-in memory at once. Requests use per-host adaptive rate limiting; HTTP 429
-responses cause the limiter to slow down, retry requests, and eventually give
-up on a company slug if it continues to be rate-limited. The default runner
+in memory at once. Requests use per-host adaptive rate limiters plus a shared
+aggregate limiter across listing API and job-page requests; HTTP 429 responses
+slow the affected host and trigger request retries. The aggregate limiter also
+slows when several different hosts return 429s close together.
+A previous 404 or 410 does not permanently exclude a slug; only a successful
+latest scrape today skips it on a normal rerun.
+The default runner
 launches `Jobs.workday_alt` after all iCIMS chunks finish. This variant first
 tries to parse job details from the public Workday job page's JSON-LD data and
-falls back to the Workday detail API when that page data is unavailable.
+falls back to the Workday detail API when page data is unavailable or needs
+additional location details. If the API fails but the page is usable, the job
+is saved and its incomplete locations are logged; use `--backfill-locations`
+on a subsequent run to retry them.
 
 ## Database and duplicate handling
 
@@ -115,6 +122,17 @@ many source rows over time, forming a history of scrape attempts.
 | `compensation_summary` | `TEXT` | Optional | Compensation information when available. |
 | `last_scanned` | `DATE` | Optional | Most recent time the scraper saw this posting. This is a scan timestamp, not a guaranteed expiration or active-status field. |
 
+### `job_posting_metadata` — degrees mentioned by each posting
+
+One row per parsed posting, filled by `Resume_Matcher/degree_parser.py`. A
+posting with no row has not been parsed yet.
+
+| Column | SQLite type | Rules | Description |
+|---|---|---|---|
+| `job_posting_id` | `INTEGER` | Primary key; foreign key to `job_postings.job_posting_id` (deleting a posting deletes its row) | The parsed posting. |
+| `mentions_high_school`, `mentions_associate`, `mentions_bachelors`, `mentions_masters`, `mentions_doctorate` | `INTEGER` | Required; `1` if the description mentions that degree, otherwise `0` | Mention flags. They say nothing about whether the degree is required or preferred. |
+| `parsed_at` | `TEXT` | Required; defaults to the current timestamp | When the description was parsed. |
+
 ### Relationships and constraints
 
 ```text
@@ -159,6 +177,12 @@ collected locations. The [GeoNames](https://download.geonames.org/export/dump/)
 `cities15000.txt` file must be available in `Jobs/Locations/`;
 a parser failure makes the overall run fail. The parser can also be run
 separately using the command below.
+
+Next, `Main.py` runs the degree parser (`python -m Resume_Matcher.degree_parser`),
+which fills `job_posting_metadata` for postings that do not have a row yet.
+A failure there never fails the scrape; skip it with `--skip-degrees`. Run the
+command directly to backfill an existing database, or add `--rebuild` to
+re-parse every posting after changing the patterns.
 
 You can optionally begin with `job_data.db` from a GitHub release to search
 previously collected postings without waiting for a full scrape. Without a
@@ -230,10 +254,163 @@ and an offline GeoNames city database to clean the locations for search filters.
 
 # How the website works
 
-The website has two pages, switched from the top bar: **Job Searcher** and
-**Job Analyst**. Both read the same SQLite database and show only *active*
-postings, meaning postings whose `last_scanned` date is within the last 3 days.
-Older postings are hidden from the website but kept in the database.
+Use the top bar to switch between the website's pages. Job Searcher and Job
+Analyst read the SQLite database and show only *active* postings, meaning
+postings whose `last_scanned` date is within the last 3 days. Older postings
+are hidden from the website but kept in the database.
+
+## Profile Creation
+
+Create multiple candidate profiles and manually add, edit, or delete work
+experience. Each entry has a job title, optional employer, dates, and
+description.
+
+A separate **Projects / activities / volunteering** section holds clubs,
+projects, school work, and volunteering. Each entry has a name, an optional
+role held, and a required description. Activities are always placed on the Job
+Matrix from their description; the role (not the name) also counts as a title
+for title similarity.
+
+Each profile also has an education section: the highest degree earned (high
+school, associate's, bachelor's, master's, or PhD), a degree title, and lists
+of licenses and certifications. Higher degrees imply the lower ones
+(a bachelor's holder also holds high school, which earns only half credit when
+matching), except that a PhD does not
+imply a master's and a bachelor's or higher does not imply an associate's, so
+the page asks about those separately. Only the degree levels affect matching
+for now; the title, licenses, and certifications are saved for later use.
+
+Profiles are stored locally in `Resume_Matcher/data/profiles.json`, which is
+ignored by Git. Back up this file separately if needed. The website has no
+sign-in, so anyone with access to the local website or file can view or change
+the profiles. Keep the website bound to localhost and protect the computer and
+backups appropriately.
+
+## Resume Matcher
+
+Select a saved candidate and choose **Find matches**. Each posting is ranked
+by `0.35 × work-experience matrix similarity + 0.35 × activity similarity
++ 0.1 × title cosine similarity + 0.2 × degree score`. If a candidate has
+only work experience or only activities, that section takes both 0.35
+weights (0.7). The weights are `WORK_WEIGHT`, `ACTIVITY_WEIGHT`,
+`TITLE_WEIGHT` and `QUALIFICATION_WEIGHT` in `website/app.py`.
+
+Work experience and activities are each combined with a soft maximum
+(`SOFTMAX_TEMPERATURE`): the closest entry counts most, other relevant entries
+add a small bonus, and unrelated ones never lower the score. This keeps
+candidates with several different directions from being averaged into the
+middle. The work-experience similarity is `1 / (1 + distance / scale)` per
+entry, as described below.
+
+Activities are compared in the full embedding space rather than as 3D points.
+Each activity description is compared with every matrix node, each job title
+takes the weighted similarity of its linked nodes, and the result is rescaled
+to 0 to 1 between fixed `ACTIVITY_SIMILARITY_FLOOR` and `_CEILING` values, so
+a vague activity cannot score as high as a strong match.
+
+The degree score is the share of the candidate's *listed* degrees (the highest
+one plus a master's or associate's they confirmed) that the posting mentions.
+If it mentions none of them but mentions a lower degree the candidate holds by
+implication (such as high school for a bachelor's holder), it earns half
+credit. Implied degrees are never counted in the denominator, so mentioning
+more levels does not raise the score. It rewards a mention, not a requirement,
+and postings without parsed degrees score 0 for this part.
+
+The title component uses the best similarity across the candidate's work
+titles and activity roles, using local `all-MiniLM-L6-v2` embeddings. Results
+are sorted highest first; untitled postings have no score and appear last.
+
+**Two-step ranking.** Step 1 ranks every posting with the node-level Job Matrix
+described above, so all postings with the same title tie on their work and
+activity parts. Step 2 then re-scores postings against their own full
+descriptions, `WINDOW_SIZE` (200, at the top of `website/app.py`) postings at a
+time, starting with the top of step 1. Each description is embedded in full
+with the Job Matrix model (no truncation) and replaces only the work-experience
+and activity parts: work experience is placed in the 3D matrix from the
+posting's embedding and uses the same distance formula, and activities use the
+cosine similarity to the activity description rescaled between
+`POSTING_ACTIVITY_FLOOR` and `_CEILING`. Title similarity and degrees are
+unchanged. Results are re-sorted inside each block only, so the order is exact
+within a block but not across blocks, and blocks already shown are never
+re-sorted. Duplicate groups stay whole in the block where they first appear.
+
+A block takes about 100 seconds to score on a 24-core CPU (about two postings
+per second), so the page shows progress while it waits. Scores are cached per
+search (candidate version, location, duplicates option, matrix and title-index
+versions), so going back is instant and nothing is computed twice; editing the
+candidate or changing the search starts fresh. When a page gets within four
+pages of the end of a block, the next block is scored in the background. Jumping
+with **Last** scores only the block you land in. Posting embeddings are kept in
+memory (up to 30,000) and are lost when the server restarts. `RESUME_MATCHER_EMBED_THREADS`
+sets the thread count (default 12). The first search after a restart also spends
+about 90 seconds preparing title positions.
+
+Postings from the same company with the same title (typically one per
+location) are collapsed into one result. It shows the best score, the combined
+locations, and a dropdown listing each posting with its own locations and
+link. Tick **Show duplicate job titles** before searching to list every posting
+separately.
+
+For each experience, an effectively 100% title cosine match uses the median
+3D position of all matching database postings. If none match, the candidate's
+full experience description is embedded with the Job Matrix model and placed
+using a similarity-weighted average of the nearest matrix points. A description
+is required for experiences that need this placement. Postings with a
+normalized title already in the matrix use its position; other titles are
+estimated from their nearest matrix titles using title embeddings.
+
+For each experience, matrix similarity is `1 / (1 + distance / scale)`, where
+distance is the 3D Euclidean distance to that experience's position and scale
+is the median distance of matrix points from their coordinate-wise median.
+It is 1 at the same point and decreases smoothly with distance. The displayed
+matrix score is the average across experiences; the closest experience and
+its distance are shown separately. Title cosine can be negative;
+the weighted score retains that sign. These are exploratory similarities, not
+qualification scores; the 3D layout is an approximation of the original
+embedding space.
+
+The search covers the entire job database, including older postings that
+Job Searcher hides. An optional location filter uses the same country, state,
+and city choices as Job Searcher; postings without a matching parsed location
+are excluded when a location is selected.
+
+Before the first search, choose **Build / update title index** and wait for it
+to finish. The initial build embeds each distinct title, can take several
+minutes, and saves an incremental index under the Git-ignored
+`Resume_Matcher/data/` directory. Update the index after new job titles are
+added; an incomplete index is reported instead of silently omitting jobs.
+The model and index run locally, and profiles are not sent to a model service.
+
+The build and candidate-title encoding need Python with
+`sentence-transformers`, `torch`, and the cached model installed. The website
+uses `RESUME_MATCHER_PYTHON` if set, otherwise the adjacent
+`embedding models/.venv` if present, or its own Python interpreter. To cache
+the public model once (using that same interpreter), run:
+
+```bash
+python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2', revision='1110a243fdf4706b3f48f1d95db1a4f5529b4d41')"
+```
+
+Matrix placement uses `JOB_MATRIX_PYTHON` if set (otherwise the same
+interpreter) and the cached `Qwen/Qwen3-Embedding-0.6B` model used to build the
+Job Matrix. The matrix must already be built. Only model downloads need
+network access; indexing and matching use cached models offline. The title
+index is separate from the Job Matrix. Title placements are calculated in
+memory on the first search after a website restart or matrix/index update, so
+that search can take longer.
+
+**Export jobs.** Enter how many jobs to export (default 200, up to 1,000) and
+choose **Export jobs**. The export first scores every block of 200 postings
+that contains one of those top results against its full description, so the
+exported ranks and weighted scores are final, then adds the jobs to
+`career_op/career_op.db` (the `career_op/` folder is ignored by git). That
+database is the input for Career Ops. Each row holds the job ID, title,
+company, full description, creation date, metadata (ATS, employment type,
+degrees mentioned, score parts, duplicate posting IDs), locations, weighted
+score, and an empty `ai_evaluation_score` for Career Ops to fill in. Exports
+accumulate, and a job is never stored twice: a repeated job ID, URL, or
+identical company + title + description is skipped, so no job is evaluated
+(and paid for) twice. Code: `Resume_Matcher/career_op_export.py`.
 
 ## Job Searcher
 
@@ -292,6 +469,48 @@ for 5 minutes, so the first load can take several seconds.
   standard deviation, coefficient of variation (CV: standard deviation divided
   by the average, which lets vendors of different sizes be compared), and the
   peak and lowest days. Only logged days are included.
+
+## Job Matrix
+
+The Job Matrix page (`/matrix`) measures "career distance" between two jobs.
+Each job is a normalised job title; its connections come from the similarity of
+the embeddings of the titles' job descriptions. Pick a start and a destination
+(search by title or click a point in the 3D view) to get two routes:
+
+- **Closest route** – the smallest total change in skills, using many small
+  steps between very similar jobs. Its summed distance is the career distance.
+- **Fewest jobs** – the fewest job changes, even if each leap is bigger.
+
+**Only postings with a country are used.** Postings without a location are
+ignored everywhere in the matrix. A title becomes a job once it has at least 2
+located postings (at most the 25,000 most widely used titles are kept; see
+`JOB_MATRIX_MIN_POSTINGS` and `JOB_MATRIX_MAX_NODES`). Titles used by at least 3
+companies form the routing network; the rest stay searchable and can be
+endpoints, but routes do not pass through them.
+
+**Countries.** The Countries box limits search, the 3D view and routes to jobs
+with postings in the chosen countries. Routes are recomputed inside the
+selection, so they never pass through a job outside it.
+
+**Keeping it up to date.** The page reads prebuilt files in `Job_Matrix/data/`
+(not committed). `python Main.py` refreshes them at the end of a run, after the
+location parser (skip with `--skip-matrix`). You can also run it directly:
+
+    python Job_Matrix/job_matrix.py update             # incremental
+    python Job_Matrix/job_matrix.py update --full      # recompute layout and families
+    python Job_Matrix/job_matrix.py watch --every 30   # update when new located postings appear
+
+An update only embeds titles it has not embedded before (or that have grown
+about 3x), using each description in full, so existing jobs keep their
+position. Progress is saved as it goes and the run can be stopped and resumed.
+New data is published as a new version and switched in at the end; the website
+reloads it automatically and an open page refreshes itself.
+
+The update needs the libraries in `Job_Matrix/requirements.txt`, which are too
+heavy for the scraper environment. `Main.py` uses the interpreter in
+`JOB_MATRIX_PYTHON`, or the `embedding models/.venv` next to this project if it
+exists. Embedding runs on the CPU at roughly 1 to 6 titles per second, so the
+first catch-up takes hours; later updates only cover new titles.
 
 # Future updates
 

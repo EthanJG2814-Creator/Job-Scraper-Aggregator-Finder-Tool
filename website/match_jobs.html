@@ -25,8 +25,8 @@
       <div>
         <p class="eyebrow">Resume Matcher</p>
         <h1>Find similar job titles</h1>
-        <p class="stats-subtitle">Ranks all stored postings, including older ones, using 50% title similarity and 50% Job Matrix proximity.</p>
-        <p class="stats-subtitle">Title similarity uses the closest title; matrix similarity averages all experience entries. Matrix positions may be estimated.</p>
+        <p class="stats-subtitle">Ranks all stored postings, including older ones, using 35% work-experience matrix proximity, 35% activity similarity, 10% title similarity and 20% degrees mentioned.</p>
+        <p class="stats-subtitle">Title similarity uses the closest work title or activity role; work experience and activities are each blended so the closest entry counts most. If a candidate has only one section, it carries both weights. Results are re-scored in blocks of about 200 postings against each posting's own description, so the order is exact within a block but not across blocks.</p>
       </div>
     </section>
     <section class="searchbar" aria-label="Resume match filters">
@@ -45,10 +45,16 @@
           </div>
         </details>
       </div>
+      <label class="current-label"><input id="show-duplicates" type="checkbox"> Show duplicate job titles</label>
       <button id="search-button" type="button">Find matches</button>
       <button id="build-index" type="button" class="refresh-button">Build / update title index</button>
+      <label>Jobs to export
+        <input id="export-count" type="number" min="1" max="1000" step="1" value="200">
+      </label>
+      <button id="export-button" type="button" class="refresh-button">Export jobs</button>
     </section>
     <p id="index-status" class="stats-subtitle" role="status" aria-live="polite"></p>
+    <p id="export-status" class="resume-status" role="status" aria-live="polite"></p>
     <p id="match-status" class="resume-status" role="status" aria-live="polite"></p>
     <section class="workspace">
       <aside class="results-panel">

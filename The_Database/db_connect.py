@@ -172,16 +172,20 @@ class database_connection_system:
         return {row[0] for row in self.cursor.fetchall()}
 
     def get_slugs_scraped_today(self, ats_vendor):
-        """Slugs finished today that should not be re-run: successes, plus
-        failures whose error wasn't a 429. Partials and 429 failures are retried."""
+        """Slugs whose latest scrape today succeeded."""
         self.cursor.execute("""
-            SELECT DISTINCT c.slug_name
-            FROM sources s
+            WITH latest AS (
+                SELECT company_id, MAX(source_id) AS source_id
+                FROM sources
+                WHERE ats_vendor = ?
+                  AND date(created_at, 'localtime') = date('now', 'localtime')
+                GROUP BY company_id
+            )
+            SELECT c.slug_name
+            FROM latest
+            JOIN sources s ON s.source_id = latest.source_id
             JOIN companies c ON c.company_id = s.company_id
-            WHERE s.ats_vendor = ?
-              AND (s.status = 'success'
-                   OR (s.status = 'fail' AND COALESCE(s.error, '') <> '429'))
-              AND date(s.created_at, 'localtime') = date('now', 'localtime')
+            WHERE s.status = 'success'
         """, (ats_vendor,))
         return {row[0] for row in self.cursor.fetchall()}
 

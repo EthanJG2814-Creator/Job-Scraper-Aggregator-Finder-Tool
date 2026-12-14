@@ -64,5 +64,22 @@ CREATE TABLE IF NOT EXISTS locations (
 
 );
 
+-- One row per parsed posting; a missing row means the description has not been parsed yet.
+-- Filled by Resume_Matcher/degree_parser.py. Each flag is 1 if the description mentions that degree.
+CREATE TABLE IF NOT EXISTS job_posting_metadata (
+    job_posting_id       INTEGER PRIMARY KEY,
+    mentions_high_school INTEGER NOT NULL DEFAULT 0,
+    mentions_associate   INTEGER NOT NULL DEFAULT 0,
+    mentions_bachelors   INTEGER NOT NULL DEFAULT 0,
+    mentions_masters     INTEGER NOT NULL DEFAULT 0,
+    mentions_doctorate   INTEGER NOT NULL DEFAULT 0,
+    parsed_at            TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    FOREIGN KEY (job_posting_id)
+        REFERENCES job_postings(job_posting_id)
+        ON UPDATE CASCADE
+        ON DELETE CASCADE
+);
+
 -- EXECUTE COMMANT:
 -- sqlite3 The_Database/job_data.db < The_Database/sql_code/Table_Create.sql

@@ -52,6 +52,32 @@
               <button type="button" id="delete-profile" class="resume-danger">Delete candidate</button>
             </div>
           </form>
+          <form id="education-form" class="resume-form experience-form">
+            <h2>Education, licenses and certifications</h2>
+            <div class="resume-fields">
+              <label>Highest degree earned
+                <select id="highest-degree">
+                  <option value="">Not specified</option>
+                  <option value="high_school">High school diploma</option>
+                  <option value="associate">Associate's</option>
+                  <option value="bachelors">Bachelor's</option>
+                  <option value="masters">Master's</option>
+                  <option value="doctorate">PhD / doctorate</option>
+                </select>
+              </label>
+              <label>Degree title <input id="degree-title" maxlength="200" placeholder="e.g. Computer Science"></label>
+            </div>
+            <label id="has-masters-label" class="current-label" hidden><input id="has-masters" type="checkbox"> I also hold a master's degree</label>
+            <label id="has-associate-label" class="current-label" hidden><input id="has-associate" type="checkbox"> I also hold an associate's degree</label>
+            <label for="licenses">Licenses (one per line)</label>
+            <textarea id="licenses" rows="3" placeholder="e.g. Registered Nurse (RN)"></textarea>
+            <label for="certifications">Certifications (one per line)</label>
+            <textarea id="certifications" rows="3" placeholder="e.g. PMP"></textarea>
+            <p class="resume-hint">Matching currently uses the degree level only; titles, licenses and certifications are saved for later.</p>
+            <div class="form-actions">
+              <button type="submit" class="resume-primary">Save education</button>
+            </div>
+          </form>
           <div class="experience-heading">
             <h2>Work experience</h2>
             <span id="experience-count" class="panel-total"></span>
@@ -71,6 +97,25 @@
             <div class="form-actions">
               <button type="submit" id="save-experience" class="resume-primary">Add experience</button>
               <button type="button" id="cancel-edit" class="refresh-button" hidden>Cancel edit</button>
+            </div>
+          </form>
+          <div class="experience-heading">
+            <h2>Projects / activities / volunteering</h2>
+            <span id="activity-count" class="panel-total"></span>
+          </div>
+          <p class="resume-hint">For clubs, projects, school work, or volunteering. The description is placed on the Job Matrix, so describe what you did.</p>
+          <div id="activity-list"></div>
+          <form id="activity-form" class="resume-form experience-form">
+            <h3 id="activity-form-title">Add project or activity</h3>
+            <div class="resume-fields">
+              <label>Project or activity name <input id="activity-name" maxlength="200" required></label>
+              <label>Role or title held (optional) <input id="activity-role" maxlength="200" placeholder="e.g. Treasurer"></label>
+            </div>
+            <label for="activity-description">Description</label>
+            <textarea id="activity-description" rows="5" maxlength="10000" required placeholder="What you did, built, or organized"></textarea>
+            <div class="form-actions">
+              <button type="submit" id="save-activity" class="resume-primary">Add activity</button>
+              <button type="button" id="cancel-activity" class="refresh-button" hidden>Cancel edit</button>
             </div>
           </form>
         </div>
